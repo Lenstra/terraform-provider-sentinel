@@ -178,8 +178,10 @@ sentinel version && go test ./internal/sentinel/ -run TestIntegration -v
 
 `sentinel test -json` is the source of the detailed report. Sentinel documents that
 format as subject to change, so the runner treats it as best effort: the exit code
-decides whether the gate passes, and a report that cannot be decoded degrades to
-the raw CLI output rather than failing the run.
+decides whether the gate passes, and a passing run whose report cannot be decoded
+degrades to the exit code rather than failing the run. A non zero exit without a
+report is different: the CLI stopped before running the tests, so the functions
+return an error carrying its output.
 
 `passed` requires both a zero exit code and a report with no failure in it. That
 fails closed, which is the behaviour a policy gate wants.
@@ -193,6 +195,20 @@ if it returns anything different from what it returned at plan time. So
 `test_report` returns neither the run time nor the raw CLI output, which both
 embed timings; the raw output goes to the provider log, visible with
 `TF_LOG=debug`.
+
+Terraform also holds the calls of a single run to each other: two calls with the
+same arguments must return the same result, or the run fails with *function
+returned an inconsistent result*. A configuration easily calls a function dozens
+of times, from the preconditions of every instance of a resource for instance, so
+Terraform runs many Sentinel processes side by side over the same directory.
+Sentinel keeps state under `.sentinel` in the directory it runs in: each run reads
+the manifests under `.sentinel/test-modules` and `.sentinel/test-statics` when it
+starts and rewrites them for every test case, so runs sharing a directory break
+each other, one of them stopping with `Fatal: unexpected end of JSON input` or
+similar. The runner therefore copies the policy directory into a temporary
+directory for every run, leaving `.sentinel` out, runs the CLI there and removes
+the copy afterwards. Runs share nothing, and the policy directory is never
+written to.
 
 `sentinel.hcl` may hold `mock`, `global`, `param`, `test` and `sentinel` blocks,
 which configure a CLI run rather than the policy set. The parser ignores those

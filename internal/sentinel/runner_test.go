@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Lenstra/terraform-provider-sentinel/internal/sentineltest"
 	"github.com/google/go-cmp/cmp"
@@ -51,14 +53,21 @@ func TestRunnerTestPassing(t *testing.T) {
 		t.Errorf("Counts() = (%d, %d, %d), want (2, 2, 0)", total, passedCount, failed)
 	}
 
-	// The runner must ask for the JSON report and run inside the policy
-	// directory, since Sentinel resolves everything relative to sentinel.hcl.
+	// The runner must ask for the JSON report, and run in a copy of the policy
+	// directory: Sentinel resolves everything relative to the directory it runs
+	// in, and keeps state there that concurrent runs would share.
 	args, cwd := cli.Invocation(t)
 	if args != "test -json" {
 		t.Errorf("args = %q, want %q", args, "test -json")
 	}
-	if want := sentineltest.ResolveDir(t, dir); cwd != want {
-		t.Errorf("working directory = %q, want %q", cwd, want)
+	if cwd == sentineltest.ResolveDir(t, dir) {
+		t.Errorf("the CLI ran in the policy directory itself, want a copy")
+	}
+	if got, want := cli.ConfigSeen(t), `policy "a" {`; got != want {
+		t.Errorf("sentinel.hcl in the working directory starts with %q, want %q", got, want)
+	}
+	if _, err := os.Stat(cwd); !os.IsNotExist(err) {
+		t.Errorf("the copy %q is still there after the run (stat: %v)", cwd, err)
 	}
 }
 
@@ -226,49 +235,95 @@ func TestRunnerTestFailsClosed(t *testing.T) {
 }
 
 func TestRunnerTestUnparseableOutput(t *testing.T) {
-	// An unusable JSON report degrades to the exit code plus the raw output,
-	// rather than failing the run outright. The text here is what the CLI prints
-	// without -json.
+	// A zero exit without a usable JSON report still means every test passed,
+	// so it degrades to the exit code plus the raw output rather than failing
+	// the run outright. The text here is what the CLI prints without -json.
+	dir := sentineltest.PolicyDir(t)
+	cli := sentineltest.NewCLI(
+		t,
+		"PASS - policy.sentinel\n  PASS - test/policy/good.hcl\n",
+		"a warning\n",
+		0,
+	)
+
+	runner := &Runner{Binary: cli.Binary}
+	report, err := runner.Test(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("Test: %s", err)
+	}
+
+	if !report.Passed {
+		t.Errorf("Passed = false, want true")
+	}
+	if report.Decoded {
+		t.Errorf("Decoded = true, want false")
+	}
+	if len(report.Policies) != 0 {
+		t.Errorf("Policies = %v, want none", report.Policies)
+	}
+	// Both streams are kept, since neither is a JSON report.
+	for _, want := range []string{"PASS - policy.sentinel", "a warning"} {
+		if !strings.Contains(report.Output, want) {
+			t.Errorf("Output = %q, want it to contain %q", report.Output, want)
+		}
+	}
+}
+
+func TestRunnerTestFatalWithoutReport(t *testing.T) {
+	// A non zero exit without a JSON report means the CLI stopped before
+	// running the tests, as it does when two runs race on the manifests in
+	// .sentinel. That is not a verdict on the policies, so it is an error, and
+	// the error carries what the CLI printed.
 	tests := map[string]struct {
-		exitCode   int
-		wantPassed bool
+		stdout, stderr string
+		wantInErr      []string
 	}{
-		"exit zero":     {exitCode: 0, wantPassed: true},
-		"exit non zero": {exitCode: 3, wantPassed: false},
+		"fatal on stdout": {
+			stdout:    "Fatal: unexpected end of JSON input\n",
+			wantInErr: []string{"exited 1", "without a JSON report", "Fatal: unexpected end of JSON input"},
+		},
+		"message on stderr": {
+			stderr:    "something went wrong\n",
+			wantInErr: []string{"exited 1", "something went wrong"},
+		},
+		"no output": {
+			wantInErr: []string{"exited 1", "printed nothing"},
+		},
 	}
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			dir := sentineltest.PolicyDir(t)
-			cli := sentineltest.NewCLI(
-				t,
-				"PASS - policy.sentinel\n  PASS - test/policy/good.hcl\n",
-				"a warning\n",
-				test.exitCode,
-			)
+			cli := sentineltest.NewCLI(t, test.stdout, test.stderr, 1)
 
 			runner := &Runner{Binary: cli.Binary}
 			report, err := runner.Test(context.Background(), dir)
-			if err != nil {
-				t.Fatalf("Test: %s", err)
+			if err == nil {
+				t.Fatalf("Test returned a report (%+v), want an error", report)
 			}
-
-			if report.Passed != test.wantPassed {
-				t.Errorf("Passed = %t, want %t", report.Passed, test.wantPassed)
-			}
-			if report.ExitCode != test.exitCode {
-				t.Errorf("ExitCode = %d, want %d", report.ExitCode, test.exitCode)
-			}
-			if len(report.Policies) != 0 {
-				t.Errorf("Policies = %v, want none", report.Policies)
-			}
-			// Both streams are kept, since neither is a JSON report.
-			for _, want := range []string{"PASS - policy.sentinel", "a warning"} {
-				if !strings.Contains(report.Output, want) {
-					t.Errorf("Output = %q, want it to contain %q", report.Output, want)
+			for _, want := range test.wantInErr {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
 				}
 			}
 		})
+	}
+}
+
+func TestRunnerTestFatalOutputIsTruncated(t *testing.T) {
+	dir := sentineltest.PolicyDir(t)
+	cli := sentineltest.NewCLI(t, strings.Repeat("x", 3*maxExcerpt), "", 1)
+
+	runner := &Runner{Binary: cli.Binary}
+	_, err := runner.Test(context.Background(), dir)
+	if err == nil {
+		t.Fatal("Test succeeded, want an error")
+	}
+	if len(err.Error()) > 2*maxExcerpt {
+		t.Errorf("error is %d bytes long, want the output cut to about %d", len(err.Error()), maxExcerpt)
+	}
+	if !strings.Contains(err.Error(), "[output truncated]") {
+		t.Errorf("error does not say the output was truncated")
 	}
 }
 
@@ -379,4 +434,78 @@ func TestResolveBinary(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRunnerTestInterrupted(t *testing.T) {
+	// A CLI killed because the context ended has not reported on the policies,
+	// so the run must come back as an error rather than as a failing report.
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake CLI is a shell script")
+	}
+
+	dir := sentineltest.PolicyDir(t)
+	binary := filepath.Join(t.TempDir(), "sentinel")
+	sentineltest.WriteFile(t, binary, "#!/bin/sh\nexec sleep 10\n")
+	if err := os.Chmod(binary, 0o755); err != nil {
+		t.Fatalf("chmod: %s", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	runner := &Runner{Binary: binary}
+	report, err := runner.Test(ctx, dir)
+	if err == nil {
+		t.Fatalf("Test returned a report (%+v), want an error", report)
+	}
+	if !strings.Contains(err.Error(), "interrupted") {
+		t.Errorf("error %q does not say the run was interrupted", err)
+	}
+}
+
+func TestCopyDir(t *testing.T) {
+	src := t.TempDir()
+	outside := t.TempDir()
+	sentineltest.WriteFile(t, filepath.Join(src, ConfigFileName), "config")
+	if err := os.MkdirAll(filepath.Join(src, "test", "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentineltest.WriteFile(t, filepath.Join(src, "test", "a", "pass.hcl"), "case")
+	sentineltest.WriteFile(t, filepath.Join(outside, "shared.sentinel"), "shared")
+	if err := os.Symlink(filepath.Join(outside, "shared.sentinel"), filepath.Join(src, "shared.sentinel")); err != nil {
+		t.Fatal(err)
+	}
+	// A relative link must still resolve from the copy.
+	if err := os.Symlink(filepath.Join("test", "a", "pass.hcl"), filepath.Join(src, "relative.hcl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, StateDirName, "test-modules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentineltest.WriteFile(t, filepath.Join(src, StateDirName, "test-modules", "manifest.json"), "{")
+
+	dst := t.TempDir()
+	if err := copyDir(src, dst); err != nil {
+		t.Fatalf("copyDir: %s", err)
+	}
+
+	for path, want := range map[string]string{
+		ConfigFileName:                         "config",
+		filepath.Join("test", "a", "pass.hcl"): "case",
+		"shared.sentinel":                      "shared",
+		"relative.hcl":                         "case",
+	} {
+		got, err := os.ReadFile(filepath.Join(dst, path))
+		if err != nil {
+			t.Errorf("reading %s from the copy: %s", path, err)
+			continue
+		}
+		if string(got) != want {
+			t.Errorf("%s = %q, want %q", path, got, want)
+		}
+	}
+
+	if _, err := os.Stat(filepath.Join(dst, StateDirName)); !os.IsNotExist(err) {
+		t.Errorf("%s was copied (stat: %v), want it left out", StateDirName, err)
+	}
 }

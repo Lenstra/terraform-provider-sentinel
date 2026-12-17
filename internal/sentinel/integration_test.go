@@ -2,9 +2,11 @@ package sentinel
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -212,5 +214,84 @@ policy "untested" {
 	// Only the broken policy failed.
 	if len(report.Failures) != 1 {
 		t.Errorf("got %d failures, want 1: %v", len(report.Failures), report.Failures)
+	}
+}
+
+// TestIntegrationConcurrentRuns runs the CLI many times at once over one policy
+// directory, as Terraform does when several calls share the same arguments.
+// Sentinel rewrites manifests under .sentinel for every test case that uses a
+// module or a static import, and runs sharing that directory used to stop with
+// "Fatal: unexpected end of JSON input" and the like. Each run works on its own
+// copy, so every one of them must pass.
+func TestIntegrationConcurrentRuns(t *testing.T) {
+	runner := &Runner{Binary: realBinary(t)}
+
+	dir := t.TempDir()
+	writePolicyFile(t, dir, ConfigFileName, `policy "p" {
+  source            = "./p.sentinel"
+  enforcement_level = "advisory"
+}
+`)
+	writePolicyFile(t, dir, "modules/m.sentinel", "add = func(a, b) { return a + b }\n")
+	writePolicyFile(t, dir, "data.json", `{"k": 1}`+"\n")
+	writePolicyFile(t, dir, "p.sentinel", `import "m"
+import "data"
+
+main = rule { m.add(1, data.k) is 2 }
+`)
+	for i := range 30 {
+		writePolicyFile(t, dir, fmt.Sprintf("test/p/c%d.hcl", i), `import "module" "m" {
+  source = "../../modules/m.sentinel"
+}
+
+import "static" "data" {
+  source = "../../data.json"
+  format = "json"
+}
+
+test {
+  rules = { main = true }
+}
+`)
+	}
+
+	const runs = 24
+	errs := make([]error, runs)
+	reports := make([]*Report, runs)
+
+	var wg sync.WaitGroup
+	for i := range runs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			reports[i], errs[i] = runner.Test(context.Background(), dir)
+		}()
+	}
+	wg.Wait()
+
+	for i := range runs {
+		if errs[i] != nil {
+			t.Errorf("run %d: %s", i, errs[i])
+			continue
+		}
+		if !reports[i].Passed {
+			t.Errorf("run %d: Passed = false. Failures: %v", i, reports[i].Failures)
+		}
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, StateDirName)); !os.IsNotExist(err) {
+		t.Errorf("a run left %s in the policy directory (stat: %v)", StateDirName, err)
+	}
+}
+
+func writePolicyFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+
+	path := filepath.Join(dir, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }

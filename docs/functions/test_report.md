@@ -81,8 +81,9 @@ The returned object has these attributes:
       here, so a rule absent from the map either passed or was not asserted.
       This is where a failing case explains itself: `errors` stays empty for an
       assertion failure.
-- `decoded` (Boolean) Whether the JSON report could be read. When `false`, only
-  `passed`, `exit_code` and `failures` carry information.
+- `decoded` (Boolean) Whether the JSON report could be read. It can only be
+  `false` on a passing run, since a run that exits non zero without a report
+  returns an error; `passed` and `exit_code` then carry the information.
 
 ## Notes
 
@@ -100,6 +101,14 @@ The raw output goes to the provider log instead:
 TF_LOG=debug terraform plan
 ```
 
+Terraform also requires every call with the same arguments to return the same
+result within a run, and evaluates calls in parallel. Each call therefore runs
+Sentinel on its own temporary copy of the directory: runs sharing a directory
+break each other through the state Sentinel keeps under `.sentinel`, and one of
+them would stop with a `Fatal:` error while the others succeed. A test that
+refers to a file outside the directory, through `../`, will not find it in the
+copy.
+
 The same constraint applies to the policies themselves. Editing them between a
 saved plan and its apply changes the result and fails the apply, which is the
 intended outcome: the plan was approved against different policies.
@@ -109,10 +118,16 @@ intended outcome: the plan was approved against different policies.
 `passed` and `exit_code` come from the CLI exit status. Everything else comes from
 `sentinel test -json`.
 
-Sentinel documents that JSON format as subject to change. When it cannot be
-decoded, `decoded` comes back `false`, `policies` is empty, the counts are zero,
-and `failures` holds one line pointing at the directory to run `sentinel test` in.
-The gate itself still works, off the exit code.
+Sentinel documents that JSON format as subject to change. When a run exits zero
+but its report cannot be decoded, `decoded` comes back `false`, `policies` is
+empty and the counts are zero; the gate still passes, off the exit code.
+
+A run that exits non zero without a JSON report did not run the tests: the CLI
+stopped first, typically on a `Fatal:` line. The function returns an error
+carrying the CLI output rather than a failing result, since that is no verdict on
+the policies, and since another run over the same policies may well succeed
+while Terraform requires every call with the same arguments to return the same
+result.
 
 `passed` requires both a zero exit code and a report with no failure in it. That
 fails closed: since this gates an apply, a disagreement between the two must never
@@ -121,9 +136,9 @@ let a failing policy through.
 ### Errors versus failures
 
 A run that completes with failing tests returns a report with `passed` set to
-`false`. Failing to run the CLI at all, a missing binary or a directory with no
-`sentinel.hcl`, returns an error instead, so a broken setup is never mistaken for
-a failing policy.
+`false`. Failing to run the tests at all, a missing binary, a directory with no
+`sentinel.hcl` or a CLI that stops without a JSON report, returns an error
+instead, so a broken setup is never mistaken for a failing policy.
 
 Note the third case: a policy the CLI could not parse comes back inside the
 report, as a policy with status `ERROR`, no cases and a message in `errors`. It
