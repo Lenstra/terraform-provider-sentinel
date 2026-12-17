@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -164,15 +166,38 @@ func (r *Runner) Test(ctx context.Context, dir string) (*Report, error) {
 		}
 	}
 
+	// Every run works on its own copy of the policy directory. Sentinel keeps
+	// state under .sentinel in the directory it runs in: each run reads the
+	// manifests there when it starts and rewrites them for every test case, so
+	// two runs side by side in one directory break each other, one of them
+	// stopping with a "Fatal:" error. Terraform evaluates function calls in
+	// parallel, so calls over the same policies would otherwise race.
+	workDir, err := os.MkdirTemp("", "terraform-provider-sentinel-")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create a working directory for %q: %w", dir, err)
+	}
+	defer os.RemoveAll(workDir)
+
+	if err := copyDir(dir, workDir); err != nil {
+		return nil, fmt.Errorf("failed to copy the policy directory %q: %w", dir, err)
+	}
+
 	var stdout, stderr bytes.Buffer
 	// Sentinel resolves policy sources, modules and test cases relative to the
-	// configuration file, so the CLI has to run in the policy directory.
+	// directory it runs in, so the CLI runs at the root of the copy.
 	cmd := exec.CommandContext(ctx, binary, "test", "-json")
-	cmd.Dir = dir
+	cmd.Dir = workDir
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	runErr := cmd.Run()
+
+	// A CLI killed because the context ended did not report on the policies.
+	// Returning its exit status as a result would pass off an interrupted run
+	// as a failing one.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, fmt.Errorf("running %q test in %q was interrupted: %w", binary, dir, ctxErr)
+	}
 
 	report := &Report{
 		Output: combineOutput(stdout.String(), stderr.String()),
@@ -188,18 +213,120 @@ func (r *Runner) Test(ctx context.Context, dir string) (*Report, error) {
 		return nil, fmt.Errorf("failed to run %q test in %q: %w", binary, dir, runErr)
 	}
 
-	// The JSON report only adds detail. Sentinel documents its shape as subject
-	// to change, so a decode failure must not turn a usable exit code into an
-	// error.
-	if err := report.decode(stdout.Bytes()); err == nil {
+	decodeErr := report.decode(stdout.Bytes())
+	if decodeErr == nil {
 		report.Decoded = true
 		report.collectFailures()
 		if len(report.Failures) > 0 {
 			report.Passed = false
 		}
+		return report, nil
 	}
 
+	// A non zero exit with a report means the tests ran and some failed, which
+	// is a result. Without one, the CLI stopped before running them, typically
+	// with a "Fatal:" line: that is not a verdict on the policies, so it must
+	// not pass for one. It also cannot be returned as a result, since another
+	// run over the same policies may well succeed and Terraform requires every
+	// call with the same arguments to return the same result.
+	if report.ExitCode != 0 {
+		return nil, fmt.Errorf(
+			"%q test exited %d in %q without a JSON report, so the tests did not run: %s",
+			binary, report.ExitCode, dir, excerpt(report.Output),
+		)
+	}
+
+	// A zero exit without a readable report still says every test passed.
+	// Sentinel documents the report's shape as subject to change, so a decode
+	// failure alone must not turn that verdict into an error.
 	return report, nil
+}
+
+// maxExcerpt bounds how much CLI output an error message carries.
+const maxExcerpt = 4000
+
+// excerpt returns the CLI output for an error message, cut to maxExcerpt bytes.
+// An error can carry it, unlike a result: Terraform does not compare errors
+// between calls.
+func excerpt(output string) string {
+	if output == "" {
+		return "the CLI printed nothing"
+	}
+	if len(output) > maxExcerpt {
+		return output[:maxExcerpt] + "\n[output truncated]"
+	}
+	return output
+}
+
+// StateDirName is the directory Sentinel keeps its state in, inside the
+// directory it runs in.
+const StateDirName = ".sentinel"
+
+// copyDir copies the tree under src into dst, which must exist. It leaves out
+// the Sentinel state directory at the root of src, which a run started by hand
+// may be rewriting, and which every run recreates anyway. A symbolic link is
+// recreated pointing at what it resolves to, so that a link relative to src
+// still works from the copy.
+func copyDir(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		if rel == StateDirName && entry.IsDir() {
+			return filepath.SkipDir
+		}
+
+		target := filepath.Join(dst, rel)
+		switch {
+		case entry.IsDir():
+			return os.Mkdir(target, 0o755)
+		case entry.Type()&fs.ModeSymlink != 0:
+			link, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				// A dangling link stays dangling, as it was in src.
+				if link, err = os.Readlink(path); err != nil {
+					return err
+				}
+			}
+			return os.Symlink(link, target)
+		case entry.Type().IsRegular():
+			return copyFile(path, target)
+		default:
+			// Sockets, pipes and devices have no place in a policy set.
+			return nil
+		}
+	})
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func checkConfigDir(dir string) error {

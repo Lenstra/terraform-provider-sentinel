@@ -231,30 +231,39 @@ func TestTestReportFunctionRunPolicyWithoutCases(t *testing.T) {
 }
 
 func TestTestReportFunctionRunUnparseableOutput(t *testing.T) {
+	// A passing run whose report cannot be read still reports the pass.
 	dir := sentineltest.PolicyDir(t)
-	cli := sentineltest.NewCLI(t, "FAIL - a.sentinel\n", "something went wrong\n", 1)
+	cli := sentineltest.NewCLI(t, "PASS - a.sentinel\n", "", 0)
 	t.Setenv(sentinel.BinaryEnvVar, cli.Binary)
 
 	got := runTestReport(t, dir)
 
-	if got.Passed {
-		t.Errorf("passed = true, want false")
+	if !got.Passed {
+		t.Errorf("passed = false, want true")
 	}
 	if got.Decoded {
 		t.Errorf("decoded = true, want false")
 	}
-	if len(got.Policies) != 0 {
-		t.Errorf("policies = %v, want none", got.Policies)
+	if len(got.Policies) != 0 || len(got.Failures) != 0 {
+		t.Errorf("policies = %v, failures = %v, want none", got.Policies, got.Failures)
 	}
+}
 
-	// The raw output cannot be returned without breaking the function's
-	// reproducibility, so the failure has to say where to look instead.
-	if len(got.Failures) != 1 {
-		t.Fatalf("got %d failures, want 1: %v", len(got.Failures), got.Failures)
+// TestTestReportFunctionRunFatal covers a CLI that stopped before running the
+// tests. That is no verdict on the policies, so it is an error, which can carry
+// the CLI output since Terraform does not compare errors between calls.
+func TestTestReportFunctionRunFatal(t *testing.T) {
+	dir := sentineltest.PolicyDir(t)
+	cli := sentineltest.NewCLI(t, "Fatal: invalid character '\"' after top-level value\n", "", 1)
+	t.Setenv(sentinel.BinaryEnvVar, cli.Binary)
+
+	_, funcErr := runFunction(t, NewTestReportFunction(), dir, types.ObjectUnknown(reportAttrTypes))
+	if funcErr == nil {
+		t.Fatal("Run succeeded, want an error")
 	}
-	for _, want := range []string{dir, "sentinel test", "TF_LOG"} {
-		if !strings.Contains(got.Failures[0], want) {
-			t.Errorf("failure %q does not mention %q", got.Failures[0], want)
+	for _, want := range []string{"without a JSON report", "Fatal: invalid character"} {
+		if !strings.Contains(funcErr.Error(), want) {
+			t.Errorf("error %q does not contain %q", funcErr, want)
 		}
 	}
 }

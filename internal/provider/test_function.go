@@ -27,9 +27,9 @@ func (f *TestFunction) Definition(ctx context.Context, req function.DefinitionRe
 		Summary: "Run the Sentinel tests of a policy set",
 		Description: "Runs `sentinel test` in the given directory and returns `true` when every test passes. " +
 			"A directory whose policies have no tests passes, matching the Sentinel CLI.\n\n" +
-			"Failing to run the CLI at all, for instance because the binary is missing or the directory holds no " +
-			"`sentinel.hcl`, returns an error rather than `false`, so a broken setup is never mistaken for a " +
-			"failing policy.\n\n" +
+			"Failing to run the tests at all, for instance because the binary is missing, the directory holds no " +
+			"`sentinel.hcl`, or the CLI exits non zero without a JSON report, returns an error rather than " +
+			"`false`, so a broken setup is never mistaken for a failing policy.\n\n" +
 			"The CLI is looked up in `PATH` as `sentinel`, unless the `SENTINEL_BINARY` environment variable points " +
 			"somewhere else.",
 		Parameters: []function.Parameter{

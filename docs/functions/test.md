@@ -11,12 +11,19 @@ Runs `sentinel test` in the given directory and returns `true` when every test
 passes. A directory whose policies have no tests passes, matching the Sentinel
 CLI.
 
-Failing to run the CLI at all, for instance because the binary is missing or the
-directory holds no `sentinel.hcl`, returns an error rather than `false`, so a
-broken setup is never mistaken for a failing policy.
+Failing to run the tests at all returns an error rather than `false`, so a broken
+setup is never mistaken for a failing policy. That covers a missing binary, a
+directory with no `sentinel.hcl`, and a CLI that exits non zero without a JSON
+report, for instance on a `Fatal:` error; the error then carries what the CLI
+printed.
 
 The CLI is looked up in `PATH` as `sentinel`, unless the `SENTINEL_BINARY`
 environment variable points somewhere else.
+
+Every run works on a temporary copy of the directory, so concurrent calls never
+share Sentinel's `.sentinel` state, and nothing is written to the directory
+itself. A test that refers to a file outside the directory, through `../`, will
+not find it in the copy.
 
 ## Example Usage
 

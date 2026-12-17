@@ -157,6 +157,7 @@ func NewCLI(t *testing.T, stdout, stderr string, exitCode int) *CLI {
 {
   echo "args: $*"
   echo "pwd: $(pwd -P)"
+  echo "config: $(head -n 1 sentinel.hcl 2>/dev/null)"
 } > %[1]q
 cat %[2]q
 cat %[3]q >&2
@@ -190,6 +191,23 @@ func (c *CLI) Invocation(t *testing.T) (args, dir string) {
 		}
 	}
 	return args, dir
+}
+
+// ConfigSeen returns the first line of the sentinel.hcl the fake CLI found in
+// its working directory, empty when there was none.
+func (c *CLI) ConfigSeen(t *testing.T) string {
+	t.Helper()
+
+	raw, err := os.ReadFile(c.logs)
+	if err != nil {
+		t.Fatalf("the fake CLI was never invoked: %s", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if config, ok := strings.CutPrefix(line, "config: "); ok {
+			return config
+		}
+	}
+	return ""
 }
 
 // PolicyDir creates a directory holding a minimal sentinel.hcl, which is what

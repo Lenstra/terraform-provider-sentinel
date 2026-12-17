@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/Lenstra/terraform-provider-sentinel/internal/sentinel"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -74,8 +73,10 @@ func (f *TestReportFunction) Definition(ctx context.Context, req function.Defini
 			"Use this instead of `provider::sentinel::test` when the precondition should say *what* failed. " +
 			"`passed` carries the same value `provider::sentinel::test` returns.\n\n" +
 			"`passed` and `exit_code` come from the CLI exit status. The remaining fields come from " +
-			"`sentinel test -json`, whose format Sentinel documents as subject to change: if it cannot be " +
-			"decoded, `decoded` is `false`, `policies` is empty and `failures` explains where to look.\n\n" +
+			"`sentinel test -json`, whose format Sentinel documents as subject to change: if a passing run's " +
+			"report cannot be decoded, `decoded` is `false` and `policies` is empty.\n\n" +
+			"A CLI that exits non zero without a JSON report did not run the tests, for instance because it " +
+			"stopped on a `Fatal:` error. That returns an error carrying the CLI output rather than `false`.\n\n" +
 			"The result has to be reproducible, since Terraform calls the function again during apply and " +
 			"fails the run if it returns something different. That is why neither the run time nor the raw " +
 			"CLI output is returned; the raw output goes to the provider log, visible with `TF_LOG=debug`.",
@@ -112,7 +113,7 @@ func (f *TestReportFunction) Run(ctx context.Context, req function.RunRequest, r
 		"output":    report.Output,
 	})
 
-	value, diags := reportValue(ctx, dir, report)
+	value, diags := reportValue(ctx, report)
 	if diags.HasError() {
 		resp.Error = function.ConcatFuncErrors(resp.Error, function.FuncErrorFromDiags(ctx, diags))
 		return
@@ -122,23 +123,12 @@ func (f *TestReportFunction) Run(ctx context.Context, req function.RunRequest, r
 }
 
 // reportValue converts a report into the object the function returns.
-func reportValue(ctx context.Context, dir string, report *sentinel.Report) (types.Object, diag.Diagnostics) {
+func reportValue(ctx context.Context, report *sentinel.Report) (types.Object, diag.Diagnostics) {
 	total, passed, failed := report.Counts()
 
-	// A run that failed without a readable report would otherwise come back with
-	// nothing to act on, since the raw output cannot be returned. Point at where
-	// to look instead, in terms that do not change between plan and apply.
 	decoded := report.Decoded
-	failureList := report.Failures
-	if !decoded && !report.Passed {
-		failureList = append(failureList, fmt.Sprintf(
-			"the Sentinel CLI exited %d in %q without a readable JSON report; "+
-				"run `sentinel test` there, or set TF_LOG=debug to see its output",
-			report.ExitCode, dir,
-		))
-	}
 
-	failures, diags := stringList(ctx, failureList)
+	failures, diags := stringList(ctx, report.Failures)
 	if diags.HasError() {
 		return types.ObjectNull(reportAttrTypes), diags
 	}
